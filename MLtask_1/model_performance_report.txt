@@ -1,0 +1,36 @@
+
+植物幼苗分类 - 模型性能报告
+============================================================
+生成时间: 2025-12-03 15:09:58
+
+数据集信息:
+  - 训练样本数: 2000
+  - 测试样本数: 100
+  - 类别数: 5
+  - 类别: Black-grass, Common wheat, Loose Silky-bent, Scentless Mayweed, Sugar beet
+
+特征工程:
+  - SIFT特征 (Scale Invariant Feature Transform)
+  - HOG特征 (Histogram of Oriented Gradients)
+  - LBP特征 (Local Binary Pattern)
+  - Haar-like特征 (边缘、线性、中心特征)
+  - 颜色特征 (HSV色彩空间统计和直方图)
+  - 形状特征 (边缘密度、轮廓、几何特性)
+  - 总特征维度: 83 → 83 (降维后)
+
+交叉验证结果 (5-Fold):
+  Gradient Boosting   : 0.8865 (±0.0160)
+  Ensemble            : 0.8855 (±0.0124)
+  Random Forest       : 0.8680 (±0.0306)
+  SVM (Linear)        : 0.7485 (±0.0304)
+  SVM (RBF)           : 0.6675 (±0.0455)
+
+最佳模型: Gradient Boosting
+准确率: 0.8865
+
+预测分布:
+  Black-grass              :  13 ( 13.0%)
+  Common wheat             :  16 ( 16.0%)
+  Loose Silky-bent         :  28 ( 28.0%)
+  Scentless Mayweed        :  29 ( 29.0%)
+  Sugar beet               :  14 ( 14.0%)

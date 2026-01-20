@@ -1,0 +1,356 @@
+# train_plant_task1.py
+"""
+植物幼苗分类（传统特征 + 多模型集成）
+按题目要求：SIFT, HOG, LBP, Haar-like, 颜色, 形状 + SVM/RF/XGBoost + 投票
+输出 submission-for-task1.csv （两列：id,class）
+"""
+import os
+import cv2
+import numpy as np
+import pandas as pd
+from tqdm import tqdm
+import joblib
+import warnings
+warnings.filterwarnings("ignore")
+
+from skimage.feature import hog, local_binary_pattern
+from sklearn.preprocessing import StandardScaler, LabelEncoder
+from sklearn.feature_selection import SelectKBest, f_classif
+from sklearn.decomposition import PCA
+from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
+from sklearn.svm import SVC
+from sklearn.ensemble import RandomForestClassifier, VotingClassifier
+from xgboost import XGBClassifier
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
+
+# ------------------ 配置 ------------------
+TRAIN_PATH = r"E:\MLtask_1\neu-plant-seedling-classification-2025\dataset-for-task1\dataset-for-task1\train"
+TEST_PATH = r"E:\MLtask_1\neu-plant-seedling-classification-2025\dataset-for-task1\dataset-for-task1\test"
+SUBMISSION_CSV = "submission-for-task1.csv"
+
+CATEGORIES = ['Black-grass', 'Common wheat', 'Loose Silky-bent', 'Scentless Mayweed', 'Sugar beet']
+RANDOM_STATE = 42
+IMG_SIZE = (128, 128)   # 统一 resize
+SIFT_MAX_FEATURES = 30  # 每图 SIFT 描述子数（固定长度）
+SELECT_K = 2000         # SelectKBest 保留特征数（可调整）
+PCA_COMPONENTS = 150    # PCA 降维（可调整）
+
+# ------------------ 工具 / 预处理 ------------------
+def ensure_sift():
+    # SIFT 在某些 opencv 包需要 opencv-contrib
+    try:
+        sift = cv2.SIFT_create(nfeatures=SIFT_MAX_FEATURES)
+        return True
+    except Exception as e:
+        print("Warning: SIFT not available via cv2.SIFT_create(). Try installing opencv-contrib-python.")
+        print(e)
+        return False
+
+SIFT_OK = ensure_sift()
+
+def get_leaf_mask(img):
+    """基于 HSV 的简单绿色掩码，并做开闭运算清理噪声"""
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    # 绿色阈值（可微调）
+    lower = np.array([35, 30, 30], dtype=np.uint8)
+    upper = np.array([90, 255, 255], dtype=np.uint8)
+    mask = cv2.inRange(hsv, lower, upper)
+    # morphological clean
+    kernel = np.ones((5,5), np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    return mask
+
+# ------------------ 特征提取 ------------------
+def extract_sift_features(img, max_features=SIFT_MAX_FEATURES):
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    gray = cv2.resize(gray, IMG_SIZE)
+    if not SIFT_OK:
+        # 返回零向量作为占位
+        return np.zeros(max_features * 128, dtype=float)
+    sift = cv2.SIFT_create(nfeatures=max_features)
+    kps, desc = sift.detectAndCompute(gray, None)
+    if desc is None:
+        return np.zeros(max_features * 128, dtype=float)
+    if desc.shape[0] < max_features:
+        pad = np.zeros((max_features - desc.shape[0], desc.shape[1]), dtype=float)
+        desc = np.vstack([desc, pad])
+    desc = desc[:max_features]
+    return desc.flatten()
+
+def extract_hog_features(img):
+    # 使用 skimage hog，返回 feature vector
+    img_resized = cv2.resize(img, IMG_SIZE)
+    gray = cv2.cvtColor(img_resized, cv2.COLOR_BGR2GRAY)
+    feat = hog(gray, orientations=9, pixels_per_cell=(8,8), cells_per_block=(2,2), feature_vector=True, block_norm='L2-Hys')
+    return feat
+
+def extract_lbp_features(img):
+    img_resized = cv2.resize(img, IMG_SIZE)
+    gray = cv2.cvtColor(img_resized, cv2.COLOR_BGR2GRAY)
+    radius = 3
+    n_points = 8 * radius
+    lbp = local_binary_pattern(gray, n_points, radius, method='uniform')
+    (hist, _) = np.histogram(lbp.ravel(), bins=n_points + 2, range=(0, n_points + 2))
+    hist = hist.astype("float")
+    hist /= (hist.sum() + 1e-7)
+    return hist
+
+def extract_haar_features(img):
+    gray = cv2.cvtColor(cv2.resize(img, IMG_SIZE), cv2.COLOR_BGR2GRAY).astype(np.float32)
+    h, w = gray.shape
+    features = []
+    # 垂直/水平/三矩形/中心四矩形等（与原作者思想接近）
+    step = 10
+    for i in range(0, max(1, h - 10), step):
+        for j in range(0, max(1, w - 20), step):
+            left = np.sum(gray[i:i+10, j:j+10])
+            right = np.sum(gray[i:i+10, j+10:j+20])
+            features.append(left - right)
+    for i in range(0, max(1, h - 20), step):
+        for j in range(0, max(1, w - 10), step):
+            top = np.sum(gray[i:i+10, j:j+10])
+            bottom = np.sum(gray[i+10:i+20, j:j+10])
+            features.append(top - bottom)
+    # 三矩形水平
+    for i in range(0, max(1, h - 10), step):
+        for j in range(0, max(1, w - 30), step+5):
+            left = np.sum(gray[i:i+10, j:j+10])
+            center = np.sum(gray[i:i+10, j+10:j+20])
+            right = np.sum(gray[i:i+10, j+20:j+30])
+            features.append(left + right - 2*center)
+    # 中心四矩阵
+    for i in range(0, max(1, h - 20), step):
+        for j in range(0, max(1, w - 20), step):
+            tl = np.sum(gray[i:i+10, j:j+10])
+            tr = np.sum(gray[i:i+10, j+10:j+20])
+            bl = np.sum(gray[i+10:i+20, j:j+10])
+            br = np.sum(gray[i+10:i+20, j+10:j+20])
+            features.append((tl + br) - (tr + bl))
+    feat = np.array(features, dtype=float)
+    # 固定长度（截断或填充）
+    target_len = 200
+    if feat.size < target_len:
+        padded = np.zeros(target_len, dtype=float)
+        padded[:feat.size] = feat
+        return padded
+    else:
+        return feat[:target_len]
+
+def extract_color_features(img):
+    img_resized = cv2.resize(img, IMG_SIZE)
+    hsv = cv2.cvtColor(img_resized, cv2.COLOR_BGR2HSV)
+    green_mask = cv2.inRange(hsv, (35, 40, 40), (85, 255, 255))
+    green_ratio = np.sum(green_mask > 0) / green_mask.size
+    feats = [green_ratio]
+    # HSV stats
+    for ch in range(3):
+        c = hsv[:,:,ch]
+        feats.extend([np.mean(c), np.std(c), np.median(c)])
+    # histograms
+    for ch in range(3):
+        hist = cv2.calcHist([hsv], [ch], None, [16], [0,256]).flatten()
+        hist = hist / (hist.sum() + 1e-7)
+        feats.extend(hist.tolist())
+    return np.array(feats, dtype=float)
+
+def extract_shape_features(img):
+    gray = cv2.cvtColor(cv2.resize(img, IMG_SIZE), cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(gray, 50, 150)
+    edge_density = np.sum(edges > 0) / edges.size
+    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    feats = [edge_density]
+    if contours:
+        c = max(contours, key=cv2.contourArea)
+        area = cv2.contourArea(c)
+        perim = cv2.arcLength(c, True)
+        feats.extend([area, perim])
+        circularity = (4 * np.pi * area) / (perim**2) if perim > 0 else 0
+        feats.append(circularity)
+        x,y,w,h = cv2.boundingRect(c)
+        feats.append(w/h if h>0 else 0)
+        img_area = gray.shape[0]*gray.shape[1]
+        feats.append(area / (img_area+1e-7))
+        hull = cv2.convexHull(c)
+        hull_area = cv2.contourArea(hull) if hull is not None else 0
+        feats.append(area / (hull_area+1e-7) if hull_area>0 else 0)
+        # Hu 矩（增强形状判别）
+        moments = cv2.moments(c)
+        hu = cv2.HuMoments(moments).flatten()
+        # 对 hu 做 log 变换
+        hu = -np.sign(hu) * np.log10(np.abs(hu) + 1e-9)
+        feats.extend(hu.tolist())
+        # 长度宽度比（替代项）
+        feats.append(perim / (area + 1e-7))
+    else:
+        feats.extend([0]* (6 + 7 + 1))  # 对应上面占位
+    return np.array(feats, dtype=float)
+
+def extract_all_features(img, use_mask=True):
+    """
+    对单张图像提取一套特征并展平成向量
+    - 先抠叶子（use_mask），再提取
+    """
+    img_proc = img.copy()
+    if use_mask:
+        mask = get_leaf_mask(img_proc)
+        # 如果掩码几乎为空（说明图片可能非常不同），就不要做 bitwise_and，直接 resize 原图
+        if np.sum(mask) > 10:
+            img_masked = cv2.bitwise_and(img_proc, img_proc, mask=mask)
+            img_proc = img_masked
+    # 提取各类特征
+    feats = []
+    feats.extend(extract_sift_features(img_proc).tolist())
+    feats.extend(extract_hog_features(img_proc).tolist())
+    feats.extend(extract_lbp_features(img_proc).tolist())
+    feats.extend(extract_haar_features(img_proc).tolist())
+    feats.extend(extract_color_features(img_proc).tolist())
+    feats.extend(extract_shape_features(img_proc).tolist())
+    feats = np.array(feats, dtype=float)
+    return feats
+
+# ------------------ 加载数据 ------------------
+def load_train_images(train_path):
+    images = []
+    labels = []
+    filenames = []
+    for cls in CATEGORIES:
+        folder = os.path.join(train_path, cls)
+        if not os.path.isdir(folder):
+            print(f"Warning: folder {folder} not found")
+            continue
+        files = [f for f in os.listdir(folder) if f.lower().endswith(('.png','.jpg','.jpeg'))]
+        for f in files:
+            img_path = os.path.join(folder, f)
+            img = cv2.imread(img_path)
+            if img is None:
+                continue
+            images.append(img)
+            labels.append(cls)
+            filenames.append(f)
+    return images, labels, filenames
+
+def load_test_images(test_path):
+    files = [f for f in os.listdir(test_path) if f.lower().endswith(('.png','.jpg','.jpeg'))]
+    images = []
+    filenames = []
+    for f in files:
+        img_path = os.path.join(test_path, f)
+        img = cv2.imread(img_path)
+        if img is None:
+            continue
+        images.append(img)
+        filenames.append(f)
+    return images, filenames
+
+# ------------------ 主流程 ------------------
+def analyze_dataset(train_path):
+    counts = {}
+    total = 0
+    for cls in CATEGORIES:
+        p = os.path.join(train_path, cls)
+        n = len([f for f in os.listdir(p) if f.lower().endswith(('.png','.jpg','.jpeg'))]) if os.path.exists(p) else 0
+        counts[cls] = n
+        total += n
+    print("数据总览（每类数量）:", counts, "总计:", total)
+    print("数据是否平衡:", len(set(counts.values())) == 1)
+    if total < 1000:
+        print("数据较少，建议数据增强（旋转、翻转、亮度、裁剪）")
+    return counts
+
+def build_feature_matrix(images, desc="提取特征"):
+    feats_list = []
+    for img in tqdm(images, desc=desc):
+        feats = extract_all_features(img, use_mask=True)
+        feats_list.append(feats)
+    # 统一长度（补零）
+    max_len = max(len(x) for x in feats_list)
+    X = np.zeros((len(feats_list), max_len), dtype=float)
+    for i, f in enumerate(feats_list):
+        X[i, :len(f)] = f
+    return X
+
+def train_and_predict():
+    # 1. 数据分析
+    analyze_dataset(TRAIN_PATH)
+    # 2. 加载
+    train_imgs, train_labels, train_files = load_train_images(TRAIN_PATH)
+    test_imgs, test_files = load_test_images(TEST_PATH)
+    print("训练集大小:", len(train_imgs), "测试集大小:", len(test_imgs))
+
+    # 简单打乱（保证顺序不影响）
+    # 3. 特征提取（耗时）
+    X_train = build_feature_matrix(train_imgs, desc="训练特征")
+    X_test = build_feature_matrix(test_imgs, desc="测试特征")
+    print("X_train shape:", X_train.shape, "X_test shape:", X_test.shape)
+
+    # 4. 标签编码
+    le = LabelEncoder()
+    y = le.fit_transform(train_labels)
+
+    # 5. 标准化
+    scaler = StandardScaler()
+    Xs = scaler.fit_transform(X_train)
+    Xt = scaler.transform(X_test)
+
+    # 6. 特征选择（直接使用SelectKBest，避免过度降维）
+    k = min(SELECT_K, Xs.shape[1])
+    selector = SelectKBest(f_classif, k=k)
+    Xs_sel = selector.fit_transform(Xs, y)
+    Xt_sel = selector.transform(Xt)
+    print("Feature select:", Xs.shape, "->", Xs_sel.shape)
+    
+    # 如需PCA，在SelectKBest后应用（可选）
+    pca = None
+
+    # 8. 定义模型与交叉验证
+    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
+    models = {
+        'svm': SVC(kernel='rbf', C=3.0, probability=True, random_state=RANDOM_STATE),
+        'rf' : RandomForestClassifier(n_estimators=400, max_depth=25, min_samples_split=2, random_state=RANDOM_STATE, n_jobs=-1),
+        'xgb': XGBClassifier(n_estimators=600, max_depth=11, learning_rate=0.04, subsample=0.85, colsample_bytree=0.85, gamma=0.5, use_label_encoder=False, eval_metric='mlogloss', n_jobs=-1, random_state=RANDOM_STATE)
+    }
+
+    # CV 评估每个模型（加速：用全部训练集 CV）
+    for name, m in models.items():
+        scores = cross_val_score(m, Xs_sel, y, cv=skf, scoring='accuracy', n_jobs=-1)
+        print(f"{name} CV acc: {scores.mean():.4f} (+/- {scores.std()*2:.4f})")
+
+    # 训练各模型并保存
+    for name, m in models.items():
+        m.fit(Xs_sel, y)
+        joblib.dump(m, f"model_{name}.joblib")
+    # 建立加权软投票
+    ensemble = VotingClassifier(estimators=[('svm', models['svm']), ('rf', models['rf']), ('xgb', models['xgb'])],
+                                voting='soft', weights=[1.0, 2.8, 4.0], n_jobs=-1)
+    ensemble.fit(Xs_sel, y)
+    joblib.dump(ensemble, "model_ensemble.joblib")
+
+    # 集成 CV
+    ens_scores = cross_val_score(ensemble, Xs_sel, y, cv=skf, scoring='accuracy', n_jobs=-1)
+    print("Ensemble CV acc:", ens_scores.mean(), " std:", ens_scores.std())
+
+    # 9. 在测试集上预测
+    y_test_pred = ensemble.predict(Xt_sel)
+    y_test_labels = le.inverse_transform(y_test_pred)
+
+    # 保存 submission
+    df_sub = pd.DataFrame({'ID': test_files, 'Category': y_test_labels})
+    df_sub.to_csv(SUBMISSION_CSV, index=False)
+    print("Submission saved to", SUBMISSION_CSV)
+
+    # 可选：展示训练集上的混淆矩阵/报告（用 hold-out）
+    x_tr, x_val, y_tr, y_val = train_test_split(Xs_sel, y, test_size=0.2, stratify=y, random_state=RANDOM_STATE)
+    ensemble.fit(x_tr, y_tr)
+    yv = ensemble.predict(x_val)
+    print("Validation acc:", accuracy_score(y_val, yv))
+    print(classification_report(y_val, yv, target_names=le.classes_.tolist()))
+    cm = confusion_matrix(y_val, yv)
+    print("Confusion matrix:\n", cm)
+
+    # 保存预处理器（scaler, pca, selector, label encoder）
+    joblib.dump({'scaler': scaler, 'pca': pca, 'selector': selector, 'label_encoder': le}, 'preprocessors.joblib')
+    print("Models and preprocessors saved.")
+
+if __name__ == "__main__":
+    train_and_predict()

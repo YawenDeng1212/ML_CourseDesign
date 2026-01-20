@@ -1,0 +1,85 @@
+{
+  "timestamp": "2025-12-03T15:09:58.934937",
+  "dataset_info": {
+    "train_samples": 100,
+    "test_samples": 100,
+    "num_classes": 5,
+    "categories": [
+      "Black-grass",
+      "Common wheat",
+      "Loose Silky-bent",
+      "Scentless Mayweed",
+      "Sugar beet"
+    ]
+  },
+  "cross_validation_results": {
+    "SVM (RBF)": {
+      "mean_accuracy": 0.6674999999999999,
+      "std_accuracy": 0.022748626332154638,
+      "individual_scores": [
+        0.6725,
+        0.705,
+        0.6675,
+        0.635,
+        0.6575
+      ]
+    },
+    "SVM (Linear)": {
+      "mean_accuracy": 0.7484999999999999,
+      "std_accuracy": 0.015215124054702914,
+      "individual_scores": [
+        0.7725,
+        0.76,
+        0.7375,
+        0.74,
+        0.7325
+      ]
+    },
+    "Random Forest": {
+      "mean_accuracy": 0.868,
+      "std_accuracy": 0.015280706789936132,
+      "individual_scores": [
+        0.8525,
+        0.895,
+        0.865,
+        0.855,
+        0.8725
+      ]
+    },
+    "Gradient Boosting": {
+      "mean_accuracy": 0.8864999999999998,
+      "std_accuracy": 0.008000000000000021,
+      "individual_scores": [
+        0.885,
+        0.89,
+        0.9,
+        0.88,
+        0.8775
+      ]
+    },
+    "Ensemble": {
+      "mean_accuracy": 0.8854999999999998,
+      "std_accuracy": 0.006204836822995424,
+      "individual_scores": [
+        0.88,
+        0.8975,
+        0.8825,
+        0.8825,
+        0.885
+      ]
+    }
+  },
+  "model_performance": {},
+  "prediction_distribution": {
+    "Black-grass": 13,
+    "Common wheat": 16,
+    "Loose Silky-bent": 28,
+    "Scentless Mayweed": 29,
+    "Sugar beet": 14
+  },
+  "best_model": {
+    "name": "Gradient Boosting",
+    "accuracy": 0.8864999999999998,
+    "std": 0.008000000000000021
+  }
+}
